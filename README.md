@@ -43,6 +43,15 @@ It's also possible to add more blacklisted homebrews (for example, if you use a 
 
 ## Changelog
 
+### v.2.9
+- Fixed a bug causing wrong changelogs to be shown on some PSVita apps.
+- Fixed a bug causing PSP homebrews to always show incorrect changelogs.
+- Fixed a bug causing "Tag as Updated" to not properly permanently tag certain apps.
+- Made so that the missing icons downloader runs in background. A new voice is shown on bottom right of the screen when this process is going on. As a result VitaDB Downloader will temporarily show white bubbles for homebrews lacking icons.
+- Added a new filter "Nightly Builds" to hide out homebrews released as Nightly.
+- Updated to latest vitaGL commit.
+- Made so that watching a trailer won't stop anymore animated themes backgrounds.
+
 ### v.2.8
 - Severely improved download times by optimizing SSL cryptographic resolutions and fine-tuning download buffer sizes. (Up to 2x faster)
 - Replaced Vibecoded Apps icon with a robot icon.
