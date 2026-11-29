@@ -37,6 +37,7 @@ add_executable(VitaDB
 	source/renderer.cpp
 	source/reviews.cpp
 	source/sha1.c
+	source/theme_video.cpp
 	source/unzip.c
 	source/utils.cpp
 )
@@ -68,6 +69,7 @@ target_link_libraries(VitaDB
 	taihen_stub
 	kubridge_stub
 	SceAvPlayer_stub
+	SceVideodec_stub
 	SceAppMgr_stub
 	SceAppUtil_stub
 	SceAudio_stub

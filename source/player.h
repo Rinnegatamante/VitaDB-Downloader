@@ -25,5 +25,10 @@ void video_close();
 uint64_t video_get_current_time();
 uint64_t video_get_total_time();
 bool video_is_finished();
+void video_open_background(const char *path);
+void video_close_background();
+void video_suspend_background();
+void video_resume_background(const char *path);
+GLuint video_get_background_frame(float *u, float *v);
 
 #endif

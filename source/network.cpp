@@ -333,15 +333,6 @@ static size_t write_video_cb(void *ptr, size_t size, size_t nmemb, void *stream)
 	if (is_canceled) {
 		return 0;
 	}
-	
-	if (is_cancelable) {
-		SceCtrlData pad;
-		sceCtrlPeekBufferPositive(0, &pad, 1);
-		if ((pad.buttons & SCE_CTRL_CANCEL) || (pad.buttons & SCE_CTRL_START)) {
-			is_canceled = true;
-			return 0;
-		}
-	}
 #ifdef DEBUG_NET
 	sceClibPrintf("network.cpp: write_video_cb called while video_buffer_bytes is 0x%llX and downloaded_bytes is 0x%llX\n", video_buffer_bytes, downloaded_bytes);
 #endif
@@ -354,13 +345,6 @@ static size_t write_video_cb(void *ptr, size_t size, size_t nmemb, void *stream)
 			// If a request to stop current curl handle is found, we just intentionally cause curl to error out
 			if (is_canceled) {
 				return 0;
-			} else if (is_cancelable) {
-				SceCtrlData pad;
-				sceCtrlPeekBufferPositive(0, &pad, 1);
-				if (pad.buttons & SCE_CTRL_CANCEL) {
-					is_canceled = true;
-					return 0;
-				}
 			}
 			sceKernelDelayThread(1000);
 		}
@@ -580,6 +564,10 @@ static CURLcode startDownload(const char *url, time_t timestamp = 0,
 	return res;
 }
 
+static int stream_progress(void *, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+	return is_canceled;
+}
+
 static void startStream(const char *url) {
 	curl_easy_reset(curl_handle);
 	curl_easy_setopt(curl_handle, CURLOPT_NOSIGNAL, 1L);
@@ -591,7 +579,8 @@ static void startStream(const char *url) {
 	curl_easy_setopt(curl_handle, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
 	curl_easy_setopt(curl_handle, CURLOPT_CONNECTTIMEOUT, 10L);
 	curl_easy_setopt(curl_handle, CURLOPT_FOLLOWLOCATION, 1L);
-	curl_easy_setopt(curl_handle, CURLOPT_NOPROGRESS, 1L);
+	curl_easy_setopt(curl_handle, CURLOPT_NOPROGRESS, 0L);
+	curl_easy_setopt(curl_handle, CURLOPT_XFERINFOFUNCTION, stream_progress);
 	curl_easy_setopt(curl_handle, CURLOPT_WRITEFUNCTION, write_video_cb);
 	curl_easy_setopt(curl_handle, CURLOPT_WRITEDATA, bytes_string); // Dummy
 	curl_easy_setopt(curl_handle, CURLOPT_HEADERFUNCTION, downloaded_bytes ? header_dummy_cb : header_cb);
@@ -605,6 +594,7 @@ static void startStream(const char *url) {
 	headerchunk = curl_slist_append(headerchunk, "Content-Length: 0");
 	curl_easy_setopt(curl_handle, CURLOPT_HTTPHEADER, headerchunk);
 	curl_easy_perform(curl_handle);
+	curl_slist_free_all(headerchunk);
 }
 
 int appListThread(unsigned int args, void *arg) {
@@ -723,6 +713,10 @@ int downloadMemThread(unsigned int args, void *arg) {
 
 int streamMemThread(unsigned int args, void *arg) {
 	lock_foreground_network();
+	if (is_canceled) {
+		unlock_foreground_network();
+		return 0;
+	}
 	curl_handle = curl_easy_init();
 	//printf("streaming %s\n", generic_url);
 	char *url = (char *)generic_url;
@@ -744,19 +738,17 @@ int streamMemThread(unsigned int args, void *arg) {
 	video_buffer_bytes = 0;
 	video_downloader_idx = 0;
 	video_decoder_idx = 0;
-	total_bytes = 20;
-	startStream(final_url);
-	while (downloaded_bytes < total_bytes) {
-		if (is_canceled) {
-			goto ABORT_DOWNLOAD;
-		}
+	total_bytes = 0xFFFFFFFF;
+	while (!is_canceled && curl_handle && downloaded_bytes < total_bytes) {
+		const uint64_t before = downloaded_bytes;
 		startStream(final_url);
+		if (downloaded_bytes == before)
+			break;
 	}
-ABORT_DOWNLOAD:
-	downloaded_bytes = total_bytes;
+	total_bytes = downloaded_bytes;
 	curl_easy_cleanup(curl_handle);
 	unlock_foreground_network();
-	return sceKernelExitDeleteThread(0);
+	return 0;
 }
 
 int downloadThread(unsigned int args, void *arg) {
@@ -899,10 +891,19 @@ void early_download_file(char *url, char *text) {
 	sceMsgDialogTerm();
 }
 
-void stream_video(char *url) {
+bool stream_video(const char *url) {
 	is_canceled = false;
 	is_cancelable = true;
+	total_bytes = 0xFFFFFFFF;
+	downloaded_bytes = 0;
 	video_stream_thid = sceKernelCreateThread("Video Streamer", &streamMemThread, 0x10000100, 0x100000, 0, 0, NULL);
-	sprintf((char *)generic_url, url);
-	sceKernelStartThread(video_stream_thid, 0, NULL);
+	if (video_stream_thid < 0)
+		return false;
+	snprintf((char *)generic_url, sizeof(generic_url), "%s", url);
+	if (sceKernelStartThread(video_stream_thid, 0, NULL) < 0) {
+		sceKernelDeleteThread(video_stream_thid);
+		video_stream_thid = -1;
+		return false;
+	}
+	return true;
 }

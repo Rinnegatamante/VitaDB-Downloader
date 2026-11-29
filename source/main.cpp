@@ -21,6 +21,7 @@
 #include <locale>
 #include <codecvt>
 #include <vector>
+#include <atomic>
 #include <vitasdk.h>
 #include <vitaGL.h>
 #include <imgui_vita.h>
@@ -53,10 +54,9 @@
 #define close_trailer() \
 	video_close(); \
 	if (has_animated_bg) { \
-		load_background(); \
+		video_resume_background("ux0:data/VitaDB/bg.mp4"); \
 	} \
-	audio_thd = sceKernelCreateThread("Audio Playback", &musicThread, 0x10000100, 0x100000, 0, 0, NULL); \
-	sceKernelStartThread(audio_thd, 0, NULL);
+	start_background_music();
 
 int _newlib_heap_size_user = 200 * 1024 * 1024;
 int filter_idx = 0;
@@ -341,7 +341,7 @@ void load_background() {
 	
 	SceIoStat st;
 	if (sceIoGetstat("ux0:data/VitaDB/bg.mp4", &st) >= 0) {
-		video_open("ux0:data/VitaDB/bg.mp4");
+		video_open_background("ux0:data/VitaDB/bg.mp4");
 		has_animated_bg = true;
 	} else {
 		has_animated_bg = false;
@@ -625,7 +625,7 @@ bool filterThemes(ThemeSelection *p) {
 	}
 }
 
-volatile bool kill_audio_thread = false;
+static std::atomic<bool> kill_audio_thread{false};
 static int musicThread(unsigned int args, void *arg) {
 	// Starting background music
 	SceUID f = sceIoOpen("ux0:/data/VitaDB/bg.ogg", SCE_O_RDONLY, 0777);
@@ -641,7 +641,7 @@ static int musicThread(unsigned int args, void *arg) {
 		mus = Mix_LoadMUS_RW(rw, 0);
 		Mix_PlayMusic(mus, -1);
 	} else {
-		return sceKernelExitDeleteThread(0);
+		return 0;
 	}
 	while (!kill_audio_thread) {
 		sceKernelDelayThread(1000);
@@ -649,8 +649,25 @@ static int musicThread(unsigned int args, void *arg) {
 	Mix_HaltMusic();
 	Mix_FreeMusic(mus);
 	vglFree(audio_buffer);
-	kill_audio_thread = false;
-	return sceKernelExitDeleteThread(0);
+	return 0;
+}
+
+static void start_background_music() {
+	kill_audio_thread.store(false);
+	audio_thd = sceKernelCreateThread("Audio Playback", &musicThread, 0x10000100, 0x100000, 0, 0, NULL);
+	if (audio_thd >= 0 && sceKernelStartThread(audio_thd, 0, NULL) < 0) {
+		sceKernelDeleteThread(audio_thd);
+		audio_thd = -1;
+	}
+}
+
+static void stop_background_music() {
+	if (audio_thd >= 0) {
+		kill_audio_thread.store(true);
+		sceKernelWaitThreadEnd(audio_thd, NULL, NULL);
+		sceKernelDeleteThread(audio_thd);
+		audio_thd = -1;
+	}
 }
 
 float *bg_attributes = nullptr;
@@ -658,11 +675,13 @@ void draw_background() {
 	if (!bg_attributes)
 		bg_attributes = (float*)malloc(sizeof(float) * 22);
 
+	float bg_u = 1.0f, bg_v = 1.0f;
 	if (has_animated_bg) {
-		int anim_w, anim_h;
-		GLuint anim_bg = video_get_frame(&anim_w, &anim_h);
-		if (anim_bg == 0xDEADBEEF)
+		GLuint anim_bg = video_get_background_frame(&bg_u, &bg_v);
+		if (anim_bg == 0xDEADBEEF) {
+			glClear(GL_COLOR_BUFFER_BIT);
 			return;
+		}
 		glBindTexture(GL_TEXTURE_2D, anim_bg);
 	} else {
 		glBindTexture(GL_TEXTURE_2D, bg_image);
@@ -689,12 +708,12 @@ void draw_background() {
 	
 	bg_attributes[12] = 0.0f;
 	bg_attributes[13] = 0.0f;
-	bg_attributes[14] = 1.0f;
+	bg_attributes[14] = bg_u;
 	bg_attributes[15] = 0.0f;
 	bg_attributes[16] = 0.0f;
-	bg_attributes[17] = 1.0f;
-	bg_attributes[18] = 1.0f;
-	bg_attributes[19] = 1.0f;
+	bg_attributes[17] = bg_v;
+	bg_attributes[18] = bg_u;
+	bg_attributes[19] = bg_v;
 	vglTexCoordPointerMapped(&bg_attributes[12]);
 	
 	uint16_t *bg_indices = (uint16_t*)&bg_attributes[20];
@@ -817,29 +836,20 @@ void install_theme(ThemeSelection *g) {
 	sceIoRemove("ux0:data/VitaDB/font.ttf");
 	
 	// Kill old audio playback
-	SceKernelThreadInfo info;
-	info.size = sizeof(SceKernelThreadInfo);
-	int res = sceKernelGetThreadInfo(audio_thd, &info);
-	if (res >= 0) {
-		kill_audio_thread = true;
-		while (sceKernelGetThreadInfo(audio_thd, &info) >= 0) {
-			sceKernelDelayThread(1000);
-		}
-	}
+	stop_background_music();
 
 	//Start new background audio playback
 	if (g->has_music[0] == '1') {
 		sprintf(fname, "ux0:data/VitaDB/themes/%s/bg.ogg", g->name);
 		if (sceIoGetstat(fname, &st) >= 0) {
 			copy_file(fname, "ux0:data/VitaDB/bg.ogg");
-			audio_thd = sceKernelCreateThread("Audio Playback", &musicThread, 0x10000100, 0x100000, 0, 0, NULL);
-			sceKernelStartThread(audio_thd, 0, NULL);
+			start_background_music();
 		}
 	}
 	
 	// Kill old animated background
 	if (has_animated_bg)
-		video_close();
+		video_close_background();
 	
 	// Load new background image
 	switch (g->bg_type[0]) {
@@ -905,15 +915,7 @@ void install_theme_from_shuffle(bool boot) {
 
 	// Kill old audio playback
 	if (!boot) {
-		SceKernelThreadInfo info;
-		info.size = sizeof(SceKernelThreadInfo);
-		int res = sceKernelGetThreadInfo(audio_thd, &info);
-		if (res >= 0) {
-			kill_audio_thread = true;
-			while (sceKernelGetThreadInfo(audio_thd, &info) >= 0) {
-				sceKernelDelayThread(1000);
-			}
-		}
+		stop_background_music();
 	}
 
 	//Start new background audio playback
@@ -922,14 +924,13 @@ void install_theme_from_shuffle(bool boot) {
 	if (sceIoGetstat(fname, &st) >= 0) {
 		copy_file(fname, "ux0:data/VitaDB/bg.ogg");
 		if (!boot) {
-			audio_thd = sceKernelCreateThread("Audio Playback", &musicThread, 0x10000100, 0x100000, 0, 0, NULL);
-			sceKernelStartThread(audio_thd, 0, NULL);
+			start_background_music();
 		}
 	}
 
 	// Kill old animated background
 	if (has_animated_bg && !boot)
-		video_close();
+		video_close_background();
 
 	// Load new background image
 	sprintf(fname, "ux0:data/VitaDB/themes/%s/bg.png", name);
@@ -1242,8 +1243,7 @@ extract_libshacccg:
 	sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_STOP);
 	
 	// Start background audio playback
-	audio_thd = sceKernelCreateThread("Audio Playback", &musicThread, 0x10000100, 0x100000, 0, 0, NULL);
-	sceKernelStartThread(audio_thd, 0, NULL);
+	start_background_music();
 	
 	// Daemon popup
 	SceCtrlData pad;
@@ -1381,11 +1381,7 @@ extract_libshacccg:
 		}
 		
 		if (bg_image || has_animated_bg) {
-			if (trailer_feature == FEATURE_ON && has_animated_bg) {
-				glClear(GL_COLOR_BUFFER_BIT);
-			} else {
-				draw_background();
-			}
+			draw_background();
 		}
 		
 		ImGui_ImplVitaGL_NewFrame();
@@ -2946,19 +2942,11 @@ skip_install:
 		// Queued trailer request
 		if (trailer_feature == FEATURE_LOADING) {
 			if (has_animated_bg) {
-				video_close();
+				video_suspend_background();
 			}
 			
 			// Kill old audio playback
-			SceKernelThreadInfo info;
-			info.size = sizeof(SceKernelThreadInfo);
-			int res = sceKernelGetThreadInfo(audio_thd, &info);
-			if (res >= 0) {
-				kill_audio_thread = true;
-				while (sceKernelGetThreadInfo(audio_thd, &info) >= 0) {
-					sceKernelDelayThread(1000);
-				}
-			}
+			stop_background_music();
 			
 			// Start trailer streaming
 			char trailer_url[256];
