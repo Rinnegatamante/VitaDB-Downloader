@@ -203,7 +203,7 @@ char *get_changelog(const char *file, char *id) {
 		char cur_id[8];
 		do {
 			ptr = get_value_from_json(cur_id, ptr, "id", nullptr);
-			if (!strncmp(cur_id, id, 3)) {
+			if (!strcmp(cur_id, id)) {
 				ptr = get_value_from_json(res, ptr, "changelog", &res);
 				if (res) {
 					res = unescape(res);
