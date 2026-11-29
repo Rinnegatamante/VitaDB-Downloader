@@ -248,10 +248,14 @@ static void read_icon_index(robin_hood::unordered_flat_set<std::string> &icons) 
 }
 
 bool populate_apps_database(const char *file, bool is_psp) {
-	// Read icons database
-	robin_hood::unordered_flat_set<std::string> indexed_icons;
-	read_icon_index(indexed_icons);
-	std::vector<AppSelection *> missing_icons;
+	// Load the index before the worker starts appending to it.
+	static robin_hood::unordered_flat_set<std::string> indexed_icons;
+	static bool icon_index_loaded = false;
+	if (!icon_index_loaded) {
+		read_icon_index(indexed_icons);
+		icon_index_loaded = true;
+	}
+	std::vector<std::string> missing_icons;
 
 	// Burning on screen the parsing text dialog
 	for (int i = 0; i < 3; i++) {
@@ -313,8 +317,7 @@ bool populate_apps_database(const char *file, bool is_psp) {
 			node->review_count = 0;
 			ptr = get_value_from_json(node->icon, ptr, "icon", nullptr);
 			if (node->icon[0] && node->icon[1] && indexed_icons.insert(node->icon).second) {
-				missing_icons.push_back(node);
-				//printf("%s is missing [%s]\n", node->icon, name);
+				missing_icons.emplace_back(node->icon);
 			}
 			ptr = get_value_from_json(version, ptr, "version", nullptr);
 			ptr = get_value_from_json(node->author, ptr, "author", nullptr);
@@ -429,24 +432,8 @@ bool populate_apps_database(const char *file, bool is_psp) {
 			populate_titleid_clashes(apps);
 		}
 		
-		// Downloading missing icons
-		if (!update_detected && !missing_icons.empty()) {
-			FILE *index = fopen("ux0:data/VitaDB/icons.db", "a");
-			for (size_t i = 0; i < missing_icons.size(); i++) {
-				char download_link[512];
-				sprintf(download_link, "https://www.rinnegatamante.eu/vitadb/icons/%s", missing_icons[i]->icon);
-				sceIoRemove(TEMP_DOWNLOAD_NAME);
-				download_file(download_link, "Downloading missing icons", false, i + 1, missing_icons.size());
-				sprintf(download_link, "ux0:data/VitaDB/icons/%c%c", missing_icons[i]->icon[0], missing_icons[i]->icon[1]);
-				sceIoMkdir(download_link, 0777);
-				sprintf(download_link, "ux0:data/VitaDB/icons/%c%c/%s", missing_icons[i]->icon[0], missing_icons[i]->icon[1], missing_icons[i]->icon);
-				if (sceIoRename(TEMP_DOWNLOAD_NAME, download_link) >= 0 && index) {
-					fprintf(index, "%s\n", download_link);
-				}
-			}
-			if (index) {
-				fclose(index);
-			}
+		if (!update_detected) {
+			queue_app_icons(missing_icons);
 		}
 	}
 	//printf("finished parsing\n");

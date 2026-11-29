@@ -107,6 +107,7 @@ int trophies_feature = FEATURE_OFF;
 
 SceUID trophy_thd;
 static int preview_width, preview_height, preview_x, preview_y;
+static GLuint missing_icon_texture = 0;
 GLuint preview_icon = 0, preview_shot = 0, bg_image = 0, trp_icon = 0, star_icon = 0, crank_icon = 0, ai_icon = 0, empty_icon = 0;
 
 static void restore_navigation_focus(ImGuiID item_id, const ImRect& item_rect) {
@@ -232,8 +233,31 @@ static void get_preview_path(char *path, size_t size, AppSelection *game) {
 	}
 }
 
+static void prefetch_app_icon(AppSelection *app) {
+	if (!app_icon_is_missing(app->icon)) {
+		char path[256];
+		get_preview_path(path, sizeof(path), app);
+		preview_cache_prefetch(path);
+	}
+}
+
+static void show_preview_placeholder() {
+	preview_icon = 0;
+	if (mode_idx != MODE_THEMES) {
+		preview_icon = missing_icon_texture;
+		preview_width = PREVIEW_WIDTH;
+		preview_height = PREVIEW_HEIGHT;
+		preview_x = preview_y = 0;
+	}
+}
+
 void load_preview(AppSelection *game) {
 	if (old_hovered == game) {
+		return;
+	}
+	old_hovered = nullptr;
+	if (mode_idx != MODE_THEMES && app_icon_is_missing(game->icon)) {
+		show_preview_placeholder();
 		return;
 	}
 	char path[256];
@@ -246,7 +270,7 @@ void load_preview(AppSelection *game) {
 	int width = 0, height = 0;
 	if (cache_available) {
 		if (!preview_cache_get(path, &texture, &width, &height)) {
-			preview_icon = 0;
+			show_preview_placeholder();
 			return;
 		}
 	} else {
@@ -264,6 +288,10 @@ void load_preview(AppSelection *game) {
 	}
 	preview_icon = texture;
 	old_hovered = game;
+	if (!texture) {
+		show_preview_placeholder();
+		return;
+	}
 	if (width > 0 && height > 0) {
 		float scale = MIN(PREVIEW_WIDTH / (float)width, PREVIEW_HEIGHT / (float)height);
 		preview_width = scale * (float)width;
@@ -932,6 +960,22 @@ typedef struct {
 	uint32_t size;
 } entry;
 
+static void download_app_list(SceKernelThreadEntry entry, char *message, GLuint background = 0) {
+	SceUID thread = sceKernelCreateThread("Apps List Downloader", entry, 0x10000100, 0x100000, 0, 0, nullptr);
+	if (thread < 0) {
+		return;
+	}
+	if (sceKernelStartThread(thread, 0, nullptr) >= 0) {
+		int result;
+		do {
+			draw_downloader_dialog(downloader_pass, downloaded_bytes, total_bytes, message, 1, true, background);
+			SceUInt timeout = 1;
+			result = sceKernelWaitThreadEnd(thread, nullptr, &timeout);
+		} while (result == SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+	}
+	sceKernelDeleteThread(thread);
+}
+
 int vdb_main(unsigned int argc, void* argv);
 
 int main(int argc, char **argv) {
@@ -1006,6 +1050,8 @@ int vdb_main(unsigned int argc, void* argv) {
 	if (ret != SCE_NETCTL_STATE_CONNECTED)
 		early_fatal_error("Error: You need an Internet connection to run this application.");
 	sceNetCtlTerm();
+	if (!init_network())
+		early_fatal_error("Error: Could not initialize the network downloader.");
 	
 	// Checking for libshacccg.suprx existence
 	bool use_ur0_config = false;
@@ -1136,6 +1182,9 @@ extract_libshacccg:
 	load_background();
 
 	glGenTextures(1, &empty_icon);
+	const uint8_t white[] = {255, 255, 255, 255};
+	glGenTextures(1, &missing_icon_texture);
+	glTextureImage2D(missing_icon_texture, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
 	
 	// Load trophy icon
 	int w, h;
@@ -1164,9 +1213,6 @@ extract_libshacccg:
 
 	// Initializing dear ImGui
 	ImGui::CreateContext();
-	SceKernelThreadInfo info;
-	info.size = sizeof(SceKernelThreadInfo);
-	int res = 0;
 	ImGui_ImplVitaGL_Init_Extended();
 	if (sceIoGetstat("ux0:/data/VitaDB/font.ttf", &st) >= 0)
 		ImGui::GetIO().Fonts->AddFontFromFileTTF("ux0:/data/VitaDB/font.ttf", 16.0f);
@@ -1254,12 +1300,7 @@ extract_libshacccg:
 	sceAppMgrUmount("app0:");
 	if (strlen(boot_params) == 0) {
 		if (!(pad.buttons & SCE_CTRL_RTRIGGER) || sceIoGetstat("ux0:data/VitaDB/apps.json", &st) < 0) {
-			SceUID thd = sceKernelCreateThread("Apps List Downloader", &appListThread, 0x10000100, 0x100000, 0, 0, NULL);
-			sceKernelStartThread(thd, 0, NULL);
-			do {
-				draw_downloader_dialog(downloader_pass, downloaded_bytes, total_bytes, "Downloading apps list", 1, true);
-				res = sceKernelGetThreadInfo(thd, &info);
-			} while (info.status <= SCE_THREAD_DORMANT && res >= 0);
+			download_app_list(appListThread, "Downloading apps list");
 		}
 		is_vitadb_online = populate_apps_database("ux0:data/VitaDB/apps.json", false);
 	} else {
@@ -1772,21 +1813,17 @@ extract_libshacccg:
 				last_prefetched = hovered;
 				for (size_t i = 0; i < visible_apps.size(); i++) {
 					if (visible_apps[i] == hovered) {
-						char icon_path[256];
 						for (int distance = 5; distance >= 1; distance--) {
 							if (i + distance < visible_apps.size()) {
-								get_preview_path(icon_path, sizeof(icon_path), visible_apps[i + distance]);
-								preview_cache_prefetch(icon_path);
+								prefetch_app_icon(visible_apps[i + distance]);
 							}
 						}
 						for (int distance = 2; distance >= 1; distance--) {
 							if (i >= (size_t)distance) {
-								get_preview_path(icon_path, sizeof(icon_path), visible_apps[i - distance]);
-								preview_cache_prefetch(icon_path);
+								prefetch_app_icon(visible_apps[i - distance]);
 							}
 						}
-						get_preview_path(icon_path, sizeof(icon_path), hovered);
-						preview_cache_prefetch(icon_path);
+						prefetch_app_icon(hovered);
 						break;
 					}
 				}
@@ -1983,6 +2020,13 @@ extract_libshacccg:
 			last_storage_mode = mode_idx;
 		}
 		ImGui::Text("Free storage: %.2f %s / %.2f %s", format_size(cached_free_space), format_size_str(cached_free_space), format_size(cached_total_space), format_size_str(cached_total_space));
+		unsigned icons_downloaded, icons_total;
+		if (get_app_icon_download_progress(icons_downloaded, icons_total)) {
+			char text[40];
+			snprintf(text, sizeof(text), "Icons DL: %u / %u", icons_downloaded, icons_total);
+			ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - ImGui::CalcTextSize(text).x);
+			ImGui::TextUnformatted(text);
+		}
 		ImGui::End();
 		
 		if (extra_menu_invoked) {
@@ -2982,15 +3026,12 @@ skip_install:
 		// PSP database update required
 		if (mode_idx == MODE_PSP_HBS && !psp_apps) {
 			setup_anti_burn_in();
-			SceUID thd = sceKernelCreateThread("Apps List Downloader", &appPspListThread, 0x10000100, 0x100000, 0, 0, NULL);
-			sceKernelStartThread(thd, 0, NULL);
-			do {
-				draw_downloader_dialog(downloader_pass, downloaded_bytes, total_bytes, "Downloading PSP apps list", 1, true, anti_burn_in_texture);
-				res = sceKernelGetThreadInfo(thd, &info);
-			} while (info.status <= SCE_THREAD_DORMANT && res >= 0);
+			download_app_list(appPspListThread, "Downloading PSP apps list", anti_burn_in_texture);
 			populate_apps_database("ux0:data/VitaDB/psp_apps.json", true);
 		}
 	}
+
+	stop_app_icon_downloads();
 
 	// Installing update
 	if (to_download) {

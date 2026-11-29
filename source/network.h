@@ -19,6 +19,9 @@
 #ifndef _NETWORK_H
 #define _NETWORK_H
 
+#include <string>
+#include <vector>
+
 #define MEM_BUFFER_SIZE (32 * 1024 * 1024)
 #define VIDEO_DECODER_BUFFER_SIZE (MEM_BUFFER_SIZE / 8)
 
@@ -28,6 +31,14 @@ extern uint8_t *generic_mem_buffer;
 extern volatile uint64_t total_bytes;
 extern volatile uint64_t downloaded_bytes;
 extern volatile uint8_t downloader_pass;
+
+bool init_network();
+void lock_foreground_network();
+void unlock_foreground_network();
+void queue_app_icons(const std::vector<std::string> &icons);
+bool app_icon_is_missing(const char *name);
+bool get_app_icon_download_progress(unsigned &downloaded, unsigned &total);
+void stop_app_icon_downloads();
 
 int appListThread(unsigned int args, void *arg);
 int appPspListThread(unsigned int args, void *arg);

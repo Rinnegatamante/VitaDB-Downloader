@@ -19,6 +19,8 @@
 #include <iostream>
 #include <string>
 #include <locale>
+#include <atomic>
+#include <deque>
 #include <curl/curl.h>
 #include <stdio.h>
 #include <string.h>
@@ -27,6 +29,8 @@
 #include <vitaGL.h>
 #include "dialogs.h"
 #include "network.h"
+#include "robin_hood.h"
+#include "stb_image.h"
 
 //#define DEBUG_NET // Uncomment this to enable downloader debugging
 
@@ -48,6 +52,246 @@ extern SceUID video_stream_thid;
 volatile uint64_t video_buffer_bytes = 0;
 volatile int video_decoder_idx = 0;
 volatile int video_downloader_idx = 0;
+
+static SceUID network_mutex = -1;
+static std::atomic<unsigned> foreground_requests(0);
+
+bool init_network() {
+	network_mutex = sceKernelCreateMutex("VitaDB Network", 0, 0, nullptr);
+	return network_mutex >= 0 && curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
+}
+
+void lock_foreground_network() {
+	foreground_requests.fetch_add(1);
+	sceKernelLockMutex(network_mutex, 1, nullptr);
+}
+
+void unlock_foreground_network() {
+	sceKernelUnlockMutex(network_mutex, 1);
+	foreground_requests.fetch_sub(1);
+}
+
+static SceUID icon_mutex = -1;
+static SceUID icon_work = -1;
+static std::deque<std::string> icon_queue;
+static robin_hood::unordered_flat_set<std::string> missing_app_icons;
+static unsigned icon_downloaded = 0;
+static unsigned icon_total = 0;
+static unsigned icon_pending = 0;
+static bool icon_worker_failed = false;
+static std::atomic<bool> icon_stop(false);
+static SceUID icon_thread = -1;
+
+static size_t write_icon(void *data, size_t size, size_t count, void *arg) {
+	const size_t limit = 4 * 1024 * 1024;
+	auto &bytes = *static_cast<std::vector<uint8_t> *>(arg);
+	if (size && count > (limit - bytes.size()) / size) {
+		return 0;
+	}
+	size_t length = size * count;
+	const uint8_t *begin = static_cast<const uint8_t *>(data);
+	bytes.insert(bytes.end(), begin, begin + length);
+	return length;
+}
+
+static int icon_progress(void *, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+	return icon_stop.load() || foreground_requests.load() != 0;
+}
+
+enum class IconDownloadResult { Failed, Complete, Deferred };
+
+static IconDownloadResult download_app_icon(CURL *curl, const std::string &name) {
+	char dir[64], path[256];
+	snprintf(dir, sizeof(dir), "ux0:data/VitaDB/icons/%c%c", name[0], name[1]);
+	snprintf(path, sizeof(path), "%s/%s", dir, name.c_str());
+	SceIoStat stat;
+	if (sceIoGetstat(path, &stat) < 0 || stat.st_size == 0) {
+		std::vector<uint8_t> bytes;
+		std::string url = "https://www.rinnegatamante.eu/vitadb/icons/" + name;
+		curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+		curl_easy_setopt(curl, CURLOPT_WRITEDATA, &bytes);
+		CURLcode result = curl_easy_perform(curl);
+		if (result == CURLE_ABORTED_BY_CALLBACK && !icon_stop.load()) {
+			return IconDownloadResult::Deferred;
+		}
+		long status = 0;
+		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+		int width, height;
+		if (result != CURLE_OK || status != 200 || icon_stop.load() || bytes.empty() ||
+			!stbi_info_from_memory(bytes.data(), bytes.size(), &width, &height, nullptr) ||
+			width <= 0 || height <= 0 || width > 1024 || height > 1024) {
+			return IconDownloadResult::Failed;
+		}
+
+		sceIoMkdir(dir, 0777);
+		const char *temp = "ux0:data/VitaDB/icons/.download.tmp";
+		SceUID fd = sceIoOpen(temp, SCE_O_WRONLY | SCE_O_TRUNC | SCE_O_CREAT, 0777);
+		if (fd < 0) {
+			return IconDownloadResult::Failed;
+		}
+		bool complete = sceIoWrite(fd, bytes.data(), bytes.size()) == (int)bytes.size();
+		int closed = sceIoClose(fd);
+		if (!complete || closed < 0 || sceIoRename(temp, path) < 0) {
+			sceIoRemove(temp);
+			return IconDownloadResult::Failed;
+		}
+	}
+
+	FILE *index = fopen("ux0:data/VitaDB/icons.db", "a");
+	if (index) {
+		fprintf(index, "%s\n", path);
+		fclose(index);
+	}
+	return IconDownloadResult::Complete;
+}
+
+static int app_icon_worker(unsigned int args, void *arg) {
+	sceKernelLockMutex(network_mutex, 1, nullptr);
+	CURL *curl = curl_easy_init();
+	if (!curl) {
+		sceKernelUnlockMutex(network_mutex, 1);
+		sceKernelLockMutex(icon_mutex, 1, nullptr);
+		icon_worker_failed = true;
+		sceKernelUnlockMutex(icon_mutex, 1);
+		return sceKernelExitThread(0);
+	}
+	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+	curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+	curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+	curl_easy_setopt(curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
+	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
+	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
+	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+	curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+	curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_icon);
+	curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+	curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, icon_progress);
+	sceKernelUnlockMutex(network_mutex, 1);
+
+	while (!icon_stop.load()) {
+		if (foreground_requests.load() != 0) {
+			sceKernelDelayThread(50000);
+			continue;
+		}
+		sceKernelLockMutex(icon_mutex, 1, nullptr);
+		if (icon_queue.empty()) {
+			sceKernelUnlockMutex(icon_mutex, 1);
+			sceKernelWaitSema(icon_work, 1, nullptr);
+			continue;
+		}
+		std::string name = std::move(icon_queue.front());
+		icon_queue.pop_front();
+		sceKernelUnlockMutex(icon_mutex, 1);
+
+		sceKernelLockMutex(network_mutex, 1, nullptr);
+		IconDownloadResult result = foreground_requests.load() != 0 || icon_stop.load()
+			? IconDownloadResult::Deferred : download_app_icon(curl, name);
+		sceKernelUnlockMutex(network_mutex, 1);
+
+		sceKernelLockMutex(icon_mutex, 1, nullptr);
+		if (result == IconDownloadResult::Complete) {
+			missing_app_icons.erase(name);
+			++icon_downloaded;
+		}
+		if (result == IconDownloadResult::Deferred) {
+			icon_queue.push_front(std::move(name));
+		} else {
+			--icon_pending;
+		}
+		sceKernelUnlockMutex(icon_mutex, 1);
+	}
+	sceKernelLockMutex(network_mutex, 1, nullptr);
+	curl_easy_cleanup(curl);
+	sceKernelUnlockMutex(network_mutex, 1);
+	return sceKernelExitThread(0);
+}
+
+static bool start_app_icon_worker() {
+	icon_mutex = sceKernelCreateMutex("VitaDB Icon Queue", 0, 0, nullptr);
+	if (icon_mutex < 0) {
+		return false;
+	}
+	icon_work = sceKernelCreateSema("VitaDB Icon Work", 0, 0, 1, nullptr);
+	if (icon_work >= 0) {
+		icon_stop.store(false);
+		icon_thread = sceKernelCreateThread("VitaDB Icon Downloader", app_icon_worker, 0x10000110, 0x40000, 0, 0, nullptr);
+		if (icon_thread >= 0) {
+			if (sceKernelStartThread(icon_thread, 0, nullptr) >= 0) {
+				return true;
+			}
+			sceKernelDeleteThread(icon_thread);
+			icon_thread = -1;
+		}
+		sceKernelDeleteSema(icon_work);
+		icon_work = -1;
+	}
+	sceKernelDeleteMutex(icon_mutex);
+	icon_mutex = -1;
+	return false;
+}
+
+void queue_app_icons(const std::vector<std::string> &icons) {
+	if (icons.empty() || (icon_thread < 0 && !start_app_icon_worker())) {
+		return;
+	}
+	sceKernelLockMutex(icon_mutex, 1, nullptr);
+	if (!icon_pending) {
+		icon_downloaded = icon_total = 0;
+	}
+	for (const auto &name : icons) {
+		if (name.size() >= 2 && name[0] != '.' &&
+			name.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ._-") == std::string::npos &&
+			missing_app_icons.insert(name).second) {
+			icon_queue.push_back(name);
+			++icon_total;
+			++icon_pending;
+		}
+	}
+	sceKernelUnlockMutex(icon_mutex, 1);
+	sceKernelSignalSema(icon_work, 1);
+}
+
+bool app_icon_is_missing(const char *name) {
+	if (icon_mutex < 0) {
+		return false;
+	}
+	sceKernelLockMutex(icon_mutex, 1, nullptr);
+	bool missing = missing_app_icons.count(name) != 0;
+	sceKernelUnlockMutex(icon_mutex, 1);
+	return missing;
+}
+
+bool get_app_icon_download_progress(unsigned &downloaded, unsigned &total) {
+	if (icon_mutex < 0) {
+		return false;
+	}
+	sceKernelLockMutex(icon_mutex, 1, nullptr);
+	downloaded = icon_downloaded;
+	total = icon_total;
+	bool active = icon_pending > 0 && !icon_worker_failed;
+	sceKernelUnlockMutex(icon_mutex, 1);
+	return active;
+}
+
+void stop_app_icon_downloads() {
+	if (icon_thread < 0) {
+		return;
+	}
+	icon_stop.store(true);
+	sceKernelSignalSema(icon_work, 1);
+	sceKernelWaitThreadEnd(icon_thread, nullptr, nullptr);
+	sceKernelDeleteThread(icon_thread);
+	sceKernelDeleteSema(icon_work);
+	sceKernelDeleteMutex(icon_mutex);
+	icon_thread = -1;
+	icon_work = -1;
+	icon_mutex = -1;
+	icon_queue.clear();
+	missing_app_icons.clear();
+	icon_downloaded = icon_total = icon_pending = 0;
+	icon_worker_failed = false;
+}
 
 static size_t write_cb(void *ptr, size_t size, size_t nmemb, void *stream) {
 	if (is_canceled) {
@@ -268,6 +512,7 @@ static CURLcode startDownload(const char *url, time_t timestamp = 0,
 	response_code = 0;
 	download_tstamp = 0;
 	curl_easy_reset(curl_handle);
+	curl_easy_setopt(curl_handle, CURLOPT_NOSIGNAL, 1L);
 	curl_easy_setopt(curl_handle, CURLOPT_URL, url);
 	curl_easy_setopt(curl_handle, CURLOPT_HTTPGET, 1L);
 	curl_easy_setopt(curl_handle, CURLOPT_USERAGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.36");
@@ -337,6 +582,7 @@ static CURLcode startDownload(const char *url, time_t timestamp = 0,
 
 static void startStream(const char *url) {
 	curl_easy_reset(curl_handle);
+	curl_easy_setopt(curl_handle, CURLOPT_NOSIGNAL, 1L);
 	curl_easy_setopt(curl_handle, CURLOPT_URL, url);
 	curl_easy_setopt(curl_handle, CURLOPT_HTTPGET, 1L);
 	curl_easy_setopt(curl_handle, CURLOPT_USERAGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.36");
@@ -362,6 +608,8 @@ static void startStream(const char *url) {
 }
 
 int appListThread(unsigned int args, void *arg) {
+	lock_foreground_network();
+	response_code = 0;
 	is_cancelable = false;
 	is_canceled = false;
 	curl_handle = curl_easy_init();
@@ -396,10 +644,13 @@ int appListThread(unsigned int args, void *arg) {
 	}
 	downloaded_bytes = total_bytes;
 	curl_easy_cleanup(curl_handle);
-	return sceKernelExitDeleteThread(0);
+	unlock_foreground_network();
+	return sceKernelExitThread(0);
 }
 
 int appPspListThread(unsigned int args, void *arg) {
+	lock_foreground_network();
+	response_code = 0;
 	is_cancelable = false;
 	is_canceled = false;
 	curl_handle = curl_easy_init();
@@ -434,10 +685,12 @@ int appPspListThread(unsigned int args, void *arg) {
 	}
 	downloaded_bytes = total_bytes;
 	curl_easy_cleanup(curl_handle);
-	return sceKernelExitDeleteThread(0);
+	unlock_foreground_network();
+	return sceKernelExitThread(0);
 }
 
 int downloadMemThread(unsigned int args, void *arg) {
+	lock_foreground_network();
 	curl_handle = curl_easy_init();
 	//printf("downloading %s\n", generic_url);
 	char *url = (char *)generic_url;
@@ -464,10 +717,12 @@ int downloadMemThread(unsigned int args, void *arg) {
 	downloaded_bytes = total_bytes;
 	generic_mem_buffer[downloaded_bytes] = 0;
 	curl_easy_cleanup(curl_handle);
+	unlock_foreground_network();
 	return sceKernelExitDeleteThread(0);
 }
 
 int streamMemThread(unsigned int args, void *arg) {
+	lock_foreground_network();
 	curl_handle = curl_easy_init();
 	//printf("streaming %s\n", generic_url);
 	char *url = (char *)generic_url;
@@ -500,10 +755,12 @@ int streamMemThread(unsigned int args, void *arg) {
 ABORT_DOWNLOAD:
 	downloaded_bytes = total_bytes;
 	curl_easy_cleanup(curl_handle);
+	unlock_foreground_network();
 	return sceKernelExitDeleteThread(0);
 }
 
 int downloadThread(unsigned int args, void *arg) {
+	lock_foreground_network();
 	//printf("downloading %s\n", generic_url);
 	char *url = (char *)generic_url;
 	char *space = strstr(url, " ");
@@ -573,6 +830,7 @@ ABORT_DOWNLOAD:
 	if (curl_handle) {
 		curl_easy_cleanup(curl_handle);
 	}
+	unlock_foreground_network();
 	package_download_done = true;
 	return sceKernelExitDeleteThread(0);
 }

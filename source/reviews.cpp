@@ -21,6 +21,7 @@
 #include <string.h>
 #include <vitasdk.h>
 #include <vitaGL.h>
+#include "network.h"
 #include "reviews.h"
 #include "utils.h"
 
@@ -173,6 +174,7 @@ static int reviews_thread(unsigned int args, void *arg) {
 	std::vector<review> entries;
 	int count = 0;
 	double average = 0.0;
+	lock_foreground_network();
 	CURL *curl = curl_easy_init();
 	char post[48];
 	snprintf(post, sizeof(post), "{\"hid\":\"%s\"}", reviews_id);
@@ -184,6 +186,7 @@ static int reviews_thread(unsigned int args, void *arg) {
 	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, reviews_write_cb);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
 	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
 	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -194,6 +197,7 @@ static int reviews_thread(unsigned int args, void *arg) {
 	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
 	curl_slist_free_all(headers);
 	curl_easy_cleanup(curl);
+	unlock_foreground_network();
 	parse_certified_reviews(response, entries, count, average);
 	reviews.swap(entries);
 	reviews_count = count;
