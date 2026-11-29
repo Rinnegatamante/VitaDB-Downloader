@@ -141,6 +141,7 @@ extern TrophySelection *trophies;
 extern bool update_detected;
 
 char *get_changelog(const char *file, char *id);
+bool tag_app_as_updated(AppSelection *app, bool is_psp);
 
 bool populate_apps_database(const char *file, bool is_psp);
 void populate_themes_database(const char *file);

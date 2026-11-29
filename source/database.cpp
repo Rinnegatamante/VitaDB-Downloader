@@ -191,6 +191,38 @@ static bool checksum_match(const char *hash_fname, const char *fname, AppSelecti
 	return actual.present;
 }
 
+static bool write_update_checksum(const char *path, const char *hash) {
+	char checksum[32] = {};
+	memcpy(checksum, hash, strnlen(hash, sizeof(checksum)));
+	SceUID file = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+	if (file < 0) {
+		return false;
+	}
+	int written = sceIoWrite(file, checksum, sizeof(checksum));
+	int closed = sceIoClose(file);
+	return written == (int)sizeof(checksum) && closed >= 0;
+}
+
+bool tag_app_as_updated(AppSelection *app, bool is_psp) {
+	char path[256];
+	if (is_psp) {
+		snprintf(path, sizeof(path), "%spspemu/PSP/GAME/%s/hash.vdb", pspemu_dev, app->id);
+	} else {
+		snprintf(path, sizeof(path), "ux0:app/%s/hash.vdb", app->titleid);
+	}
+	if (!write_update_checksum(path, app->hash)) {
+		return false;
+	}
+	if (!is_psp && app->aux_hash[0]) {
+		snprintf(path, sizeof(path), "ux0:app/%s/aux_hash.vdb", app->titleid);
+		if (!write_update_checksum(path, app->aux_hash)) {
+			return false;
+		}
+	}
+	app->state = APP_UPDATED;
+	return true;
+}
+
 char *get_changelog(const char *file, char *id) {
 	char *res = nullptr;
 	SceUID f = sceIoOpen(file, SCE_O_RDONLY, 0777);

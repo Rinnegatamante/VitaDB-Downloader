@@ -2129,17 +2129,9 @@ extract_libshacccg:
 				}
 			}
 			if (hovered->state == APP_OUTDATED) {
-				if (ImGui::Button("Tag as Updated", ImVec2(-1.0f, 0.0f))) {
-					char fname[256];
-					if (mode_idx == MODE_VITA_HBS) {
-						sprintf(fname, "ux0:app/%s/hash.vdb", hovered->titleid);
-					} else {
-						sprintf(fname, "%spspemu/PSP/GAME/%s/hash.vdb", pspemu_dev, hovered->id);
-					}
-					SceUID f = sceIoOpen(fname, SCE_O_CREAT | SCE_O_TRUNC | SCE_O_WRONLY, 0777);
-					sceIoWrite(f, hovered->hash, 32);
-					sceIoClose(f);
-					hovered->state = APP_UPDATED;
+				if (ImGui::Button("Tag as Updated", ImVec2(-1.0f, 0.0f)) &&
+					tag_app_as_updated(hovered, mode_idx == MODE_PSP_HBS)) {
+					filters_dirty = true;
 					extra_menu_invoked = false;
 					restore_app_focus = hovered;
 				}
