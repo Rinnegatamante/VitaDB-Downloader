@@ -2163,7 +2163,8 @@ extract_libshacccg:
 			}
 			if (ImGui::Button("View Changelog", ImVec2(-1.0f, 0.0f))) {
 				show_changelog = true;
-				changelog = get_changelog("ux0:data/VitaDB/apps.json", hovered->id);
+				const char *catalog = mode_idx == MODE_PSP_HBS ? "ux0:data/VitaDB/psp_apps.json" : "ux0:data/VitaDB/apps.json";
+				changelog = get_changelog(catalog, hovered->id);
 			}
 			ImGui::End();
 		}
@@ -2218,7 +2219,7 @@ extract_libshacccg:
 			ImGui::SetNextWindowPos(ImVec2(80, 55), ImGuiSetCond_Always);
 			ImGui::SetNextWindowSize(ImVec2(800, 472), ImGuiSetCond_Always);
 			ImGui::Begin(titlebar, nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
-			ImGui::TextWrapped(changelog ? changelog : "- First Release.");
+			ImGui::TextWrapped("%s", changelog ? changelog : "- First Release.");
 			ImGui::End();
 		}
 		
