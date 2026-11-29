@@ -20,9 +20,11 @@
 #include <string>
 #include <locale>
 #include <codecvt>
+#include <ctype.h>
 #include <stdio.h>
 #include <malloc.h>
 #include <string.h>
+#include <strings.h>
 #include <algorithm>
 #include <cmath>
 #include <vitasdk.h>
@@ -298,7 +300,7 @@ bool populate_apps_database(const char *file, bool is_psp) {
 			}
 		}
 		do {
-			char name[128], version[64], fname[128], fname2[128], smalldata[16];
+			char name[128], version[64] = {}, fname[128], fname2[128], smalldata[16];
 			ptr = get_value_from_json(name, ptr, "name", nullptr);
 			//printf("parsing %s\n", name);
 			if (!ptr) {
@@ -315,11 +317,13 @@ bool populate_apps_database(const char *file, bool is_psp) {
 			node->score = 0.0f;
 			node->review_score = -1.0f;
 			node->review_count = 0;
+			node->hash[0] = node->aux_hash[0] = 0;
 			ptr = get_value_from_json(node->icon, ptr, "icon", nullptr);
 			if (node->icon[0] && node->icon[1] && indexed_icons.insert(node->icon).second) {
 				missing_icons.emplace_back(node->icon);
 			}
 			ptr = get_value_from_json(version, ptr, "version", nullptr);
+			node->nightly = !strcmp(version, "Nightly");
 			ptr = get_value_from_json(node->author, ptr, "author", nullptr);
 			ptr = get_value_from_json(node->type, ptr, "type", nullptr);
 			ptr = get_value_from_json(node->id, ptr, "id", nullptr);

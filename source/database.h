@@ -104,6 +104,7 @@ struct AppSelection {
 	int review_count;
 	bool trophies;
 	uint8_t ai;
+	bool nightly;
 	bool favorites;
 	bool search_filtered;
 	bool filtered;

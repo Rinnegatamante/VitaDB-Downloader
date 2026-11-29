@@ -398,7 +398,8 @@ enum {
 	FILTER_VITA_APPS_OUTDATED,
 	FILTER_VITA_APPS_INSTALLED,
 	FILTER_VITA_APPS_AI_ASSISTED,
-	FILTER_VITA_APPS_VIBECODED
+	FILTER_VITA_APPS_VIBECODED,
+	FILTER_VITA_APPS_NIGHTLY
 };
 
 const char *filter_vita_apps_modes[] = {
@@ -415,9 +416,10 @@ const char *filter_vita_apps_modes[] = {
 	"Installed Apps",
 	"AI Assisted Apps",
 	"Vibecoded Apps",
+	"Nightly Builds",
 };
 
-bool filter_vita_apps_states[] = {true, true, true, true, true, true, true, true, true, true, true, true, true};
+bool filter_vita_apps_states[] = {true, true, true, true, true, true, true, true, true, true, true, true, true, true};
 
 enum {
 	FILTER_PSP_APPS_GAME,
@@ -430,7 +432,8 @@ enum {
 	FILTER_PSP_APPS_OUTDATED,
 	FILTER_PSP_APPS_INSTALLED,
 	FILTER_PSP_APPS_AI_ASSISTED,
-	FILTER_PSP_APPS_VIBECODED
+	FILTER_PSP_APPS_VIBECODED,
+	FILTER_PSP_APPS_NIGHTLY
 };
 
 const char *filter_psp_apps_modes[] = {
@@ -445,9 +448,10 @@ const char *filter_psp_apps_modes[] = {
 	"Installed Apps",
 	"AI Assisted Apps",
 	"Vibecoded Apps",
+	"Nightly Builds",
 };
 
-bool filter_psp_apps_states[] = {true, true, true, true, true, true, true, true, true, true, true};
+bool filter_psp_apps_states[] = {true, true, true, true, true, true, true, true, true, true, true, true};
 
 enum {
 	FILTER_THEMES_ALL,
@@ -532,7 +536,12 @@ bool filterVitaApps(AppSelection *p) {
 				if (p->ai == APP_VIBECODED) {
 					filter_ret(true)
 				}
-				break;				
+				break;
+			case FILTER_VITA_APPS_NIGHTLY:
+				if (p->nightly) {
+					filter_ret(true)
+				}
+				break;
 			}
 		}
 	}
@@ -593,7 +602,12 @@ bool filterPspApps(AppSelection *p) {
 				if (p->ai == APP_VIBECODED) {
 					filter_ret(true)
 				}
-				break;				
+				break;
+			case FILTER_PSP_APPS_NIGHTLY:
+				if (p->nightly) {
+					filter_ret(true)
+				}
+				break;
 			}
 		}
 	}
